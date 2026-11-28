@@ -9,7 +9,7 @@
 namespace esphome {
 namespace emporia_vue {
 
-// Trigger for after statistics sensors are updated
+// Trigger fired after Emporia Vue sensors are updated
 class EmporiaVueUpdateTrigger : public Trigger<> {
  public:
   explicit EmporiaVueUpdateTrigger(EmporiaVueComponent *parent) {
@@ -17,7 +17,7 @@ class EmporiaVueUpdateTrigger : public Trigger<> {
   }
 };
 
-}  // namespace statistics
+}  // namespace emporia_vue
 }  // namespace esphome
 
-#endif // ifdef USE_ESP32
+#endif  // ifdef USE_ESP32
