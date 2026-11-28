@@ -173,7 +173,10 @@ def _inject_variant_defaults(config):
     if CONF_RESET_PIN not in config:
         if variant == "vue3":
             config[CONF_RESET_PIN] = "GPIO23"
-    elif config[CONF_RESET_PIN] in (None, False):
+    elif (
+        config[CONF_RESET_PIN] in (None, False)
+        or str(config[CONF_RESET_PIN]).lower() == "none"
+    ):
         config.pop(CONF_RESET_PIN, None)
     return config
 

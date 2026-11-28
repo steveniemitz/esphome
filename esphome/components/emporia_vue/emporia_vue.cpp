@@ -61,8 +61,11 @@ static inline bool is_mains_port(CTInputPort port) {
 
 void EmporiaVueComponent::setup() {
   if (this->reset_pin_ != nullptr) {
+    // Pre-latch output register HIGH before enabling GPIO output driver so active-LOW
+    // ATSAMD09 (U6) /RESET never sees a boot-time LOW glitch, then write HIGH again
+    // after setup() so GPIO hold state (if enabled) also latches HIGH.
+    this->reset_pin_->digital_write(true);
     this->reset_pin_->setup();
-    // Active-LOW /RESET on ATSAMD09 (U6): drive push-pull HIGH (1) to hold MCU out of reset.
     this->reset_pin_->digital_write(true);
   }
 }
