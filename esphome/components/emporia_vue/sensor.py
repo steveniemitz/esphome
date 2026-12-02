@@ -34,6 +34,7 @@ CONF_CT_CLAMPS = "ct_clamps"
 CONF_PHASES = "phases"
 CONF_PHASE_ID = "phase_id"
 CONF_VARIANT = "variant"
+CONF_UDP_STREAM_PORT = "udp_stream_port"
 
 CONF_ON_UPDATE = "on_update"
 
@@ -203,6 +204,7 @@ CONFIG_SCHEMA = cv.All(
                 "vue2", "vue3", lower=True
             ),
             cv.Optional(CONF_RESET_PIN): pins.gpio_output_pin_schema,
+            cv.Optional(CONF_UDP_STREAM_PORT): cv.port,
             cv.Optional(CONF_ON_UPDATE): automation.validate_automation(
                 {
                     cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(
@@ -232,6 +234,9 @@ async def to_code(config):
     if CONF_RESET_PIN in config:
         reset_pin = await cg.gpio_pin_expression(config[CONF_RESET_PIN])
         cg.add(var.set_reset_pin(reset_pin))
+
+    if CONF_UDP_STREAM_PORT in config:
+        cg.add(var.set_udp_stream_port(config[CONF_UDP_STREAM_PORT]))
 
     phases = []
     for phase_config in config[CONF_PHASES]:

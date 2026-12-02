@@ -21,6 +21,9 @@ static constexpr uint8_t EMPORIA_VUE_STATUS_UNREAD = 0x03;
 static constexpr uint16_t EMPORIA_VUE_OPEN_CT_THRESHOLD = 19999;  // 0x4E1F
 static constexpr uint32_t EMPORIA_VUE_NAN_FAILURE_THRESHOLD = 5;
 static constexpr uint32_t EMPORIA_VUE_RESET_FAILURE_THRESHOLD = 31;
+static constexpr uint8_t EMPORIA_VUE_UDP_SUB_MAGIC[8] = {'E', 'V', 'U', '3', 'S', 'U', 'B', 0x01};
+static constexpr uint32_t EMPORIA_VUE_UDP_SUB_TTL_MS = 65000;
+static constexpr size_t EMPORIA_VUE_MAX_UDP_SUBSCRIBERS = 2;
 
 #if defined(EMPORIA_VUE_VARIANT_VUE3)
 static constexpr double EMPORIA_VUE_DEFAULT_CALIBRATION = 0.01916125;
@@ -58,6 +61,17 @@ struct __attribute__((__packed__)) SensorReading {
 static_assert(sizeof(ReadingPowerEntry) == 12, "ReadingPowerEntry must be 12 bytes");
 static_assert(sizeof(SensorReading) == 284, "SensorReading must be 284 bytes");
 
+struct __attribute__((__packed__)) UdpTelemetryPacket {
+  uint8_t magic[4];       // "EVU3"
+  uint8_t version;        // 1
+  uint8_t variant;        // 3 = vue3, 2 = vue2
+  uint16_t reserved;      // 0
+  uint32_t uptime_ms;     // millis() monotonic ESP32 timestamp at I2C read
+  SensorReading reading;  // 284-byte CRC-8-validated ATSAMD09 frame
+};
+
+static_assert(sizeof(UdpTelemetryPacket) == 296, "UdpTelemetryPacket must be 296 bytes");
+
 class PhaseConfig;
 class CTClampConfig;
 
@@ -72,16 +86,31 @@ class EmporiaVueComponent : public PollingComponent, public i2c::I2CDevice {
   void set_ct_clamps(std::vector<CTClampConfig *> ct_clamps) { this->ct_clamps_ = std::move(ct_clamps); }
   void set_reset_pin(GPIOPin *reset_pin) { this->reset_pin_ = reset_pin; }
   GPIOPin *get_reset_pin() const { return this->reset_pin_; }
+  void set_udp_stream_port(uint16_t port) { this->udp_stream_port_ = port; }
+  uint16_t get_udp_stream_port() const { return this->udp_stream_port_; }
 
   void update() override;
 
   void add_on_update_callback(std::function<void()> &&callback);
 
  protected:
+  struct UdpSubscriber {
+    uint32_t addr_be{0};
+    uint16_t port_be{0};
+    uint32_t last_seen_ms{0};
+    bool active{false};
+  };
+
   void handle_read_failure_();
   void publish_nan_to_all_sensors_();
+  void ensure_udp_socket_();
+  void poll_udp_subscribers_(uint32_t now_ms);
+  void emit_udp_telemetry_(const SensorReading &reading, uint32_t now_ms);
 
   GPIOPin *reset_pin_{nullptr};
+  uint16_t udp_stream_port_{0};
+  int udp_sock_{-1};
+  UdpSubscriber udp_subscribers_[EMPORIA_VUE_MAX_UDP_SUBSCRIBERS]{};
   uint8_t last_sequence_num_{0};
   bool has_last_sequence_num_{false};
   bool reset_asserted_{false};

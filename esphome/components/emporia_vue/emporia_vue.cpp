@@ -1,7 +1,21 @@
 #include "emporia_vue.h"
 
+#include <cerrno>
 #include <cmath>
+#include <cstring>
 #include <string>
+
+#if defined(USE_ESP_IDF) || defined(ESP_PLATFORM)
+#include <fcntl.h>
+#include <lwip/inet.h>
+#include <lwip/sockets.h>
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
@@ -59,6 +73,146 @@ static inline bool is_mains_port(CTInputPort port) {
   return port == CTInputPort::A || port == CTInputPort::B || port == CTInputPort::C;
 }
 
+static inline bool is_private_ipv4_be(uint32_t addr_be) {
+  const uint32_t ip = ntohl(addr_be);
+  return ((ip & 0xFF000000u) == 0x0A000000u) ||  // 10.0.0.0/8
+         ((ip & 0xFFF00000u) == 0xAC100000u) ||  // 172.16.0.0/12
+         ((ip & 0xFFFF0000u) == 0xC0A80000u) ||  // 192.168.0.0/16
+         ((ip & 0xFFC00000u) == 0x64400000u) ||  // 100.64.0.0/10 (Tailscale CGNAT)
+         ((ip & 0xFF000000u) == 0x7F000000u);    // 127.0.0.0/8 (loopback tests)
+}
+
+void EmporiaVueComponent::ensure_udp_socket_() {
+  if (this->udp_stream_port_ == 0 || this->udp_sock_ >= 0) {
+    return;
+  }
+  const int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  if (fd < 0) {
+    return;
+  }
+  const int reuse = 1;
+  (void) setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+  const int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+#if defined(USE_ESP_IDF) || defined(ESP_PLATFORM)
+    lwip_close(fd);
+#else
+    close(fd);
+#endif
+    return;
+  }
+  sockaddr_in bind_addr{};
+  bind_addr.sin_family = AF_INET;
+  bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  bind_addr.sin_port = htons(this->udp_stream_port_);
+  if (bind(fd, reinterpret_cast<const sockaddr *>(&bind_addr), sizeof(bind_addr)) < 0) {
+#if defined(USE_ESP_IDF) || defined(ESP_PLATFORM)
+    lwip_close(fd);
+#else
+    close(fd);
+#endif
+    return;
+  }
+  this->udp_sock_ = fd;
+  ESP_LOGI(TAG, "Bound non-blocking 240 ms raw telemetry UDP socket on port %u",
+           static_cast<unsigned>(this->udp_stream_port_));
+}
+
+void EmporiaVueComponent::poll_udp_subscribers_(uint32_t now_ms) {
+  if (this->udp_sock_ < 0) {
+    return;
+  }
+  uint8_t buf[16]{};
+  for (int i = 0; i < 4; ++i) {
+    sockaddr_in src{};
+    socklen_t src_len = sizeof(src);
+    const ssize_t n = recvfrom(this->udp_sock_, buf, sizeof(buf), 0, reinterpret_cast<sockaddr *>(&src), &src_len);
+    if (n < 0) {
+      break;
+    }
+    if (n != static_cast<ssize_t>(sizeof(EMPORIA_VUE_UDP_SUB_MAGIC)) ||
+        std::memcmp(buf, EMPORIA_VUE_UDP_SUB_MAGIC, sizeof(EMPORIA_VUE_UDP_SUB_MAGIC)) != 0) {
+      continue;
+    }
+    if (src.sin_family != AF_INET || !is_private_ipv4_be(src.sin_addr.s_addr)) {
+      continue;
+    }
+    size_t target_idx = 0;
+    bool matched = false;
+    for (size_t s = 0; s < EMPORIA_VUE_MAX_UDP_SUBSCRIBERS; ++s) {
+      if (this->udp_subscribers_[s].active && this->udp_subscribers_[s].addr_be == src.sin_addr.s_addr &&
+          this->udp_subscribers_[s].port_be == src.sin_port) {
+        target_idx = s;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      uint32_t oldest_age = 0;
+      for (size_t s = 0; s < EMPORIA_VUE_MAX_UDP_SUBSCRIBERS; ++s) {
+        const uint32_t age = now_ms - this->udp_subscribers_[s].last_seen_ms;
+        if (!this->udp_subscribers_[s].active || age > EMPORIA_VUE_UDP_SUB_TTL_MS) {
+          target_idx = s;
+          break;
+        }
+        if (age >= oldest_age) {
+          oldest_age = age;
+          target_idx = s;
+        }
+      }
+      char ip_str[INET_ADDRSTRLEN]{};
+      inet_ntop(AF_INET, &src.sin_addr, ip_str, sizeof(ip_str));
+      ESP_LOGI(TAG, "Registered raw telemetry UDP subscriber %s:%u", ip_str, static_cast<unsigned>(ntohs(src.sin_port)));
+    }
+    this->udp_subscribers_[target_idx].addr_be = src.sin_addr.s_addr;
+    this->udp_subscribers_[target_idx].port_be = src.sin_port;
+    this->udp_subscribers_[target_idx].last_seen_ms = now_ms;
+    this->udp_subscribers_[target_idx].active = true;
+  }
+}
+
+void EmporiaVueComponent::emit_udp_telemetry_(const SensorReading &reading, uint32_t now_ms) {
+  if (this->udp_sock_ < 0) {
+    return;
+  }
+  bool any_active = false;
+  for (auto &sub : this->udp_subscribers_) {
+    if (sub.active && (now_ms - sub.last_seen_ms) <= EMPORIA_VUE_UDP_SUB_TTL_MS) {
+      any_active = true;
+    } else {
+      sub.active = false;
+    }
+  }
+  if (!any_active) {
+    return;
+  }
+  UdpTelemetryPacket pkt{};
+  pkt.magic[0] = 'E';
+  pkt.magic[1] = 'V';
+  pkt.magic[2] = 'U';
+  pkt.magic[3] = '3';
+  pkt.version = 1;
+#if defined(EMPORIA_VUE_VARIANT_VUE3)
+  pkt.variant = 3;
+#else
+  pkt.variant = 2;
+#endif
+  pkt.reserved = 0;
+  pkt.uptime_ms = now_ms;
+  pkt.reading = reading;
+
+  for (const auto &sub : this->udp_subscribers_) {
+    if (!sub.active) {
+      continue;
+    }
+    sockaddr_in dst{};
+    dst.sin_family = AF_INET;
+    dst.sin_addr.s_addr = sub.addr_be;
+    dst.sin_port = sub.port_be;
+    (void) sendto(this->udp_sock_, &pkt, sizeof(pkt), 0, reinterpret_cast<const sockaddr *>(&dst), sizeof(dst));
+  }
+}
+
 void EmporiaVueComponent::setup() {
   if (this->reset_pin_ != nullptr) {
     // Pre-latch output register HIGH before enabling GPIO output driver so active-LOW
@@ -79,6 +233,9 @@ void EmporiaVueComponent::dump_config() {
 #endif
   LOG_I2C_DEVICE(this);
   LOG_PIN("  Reset Pin: ", this->reset_pin_);
+  if (this->udp_stream_port_ != 0) {
+    ESP_LOGCONFIG(TAG, "  UDP Raw Stream Port: %u", static_cast<unsigned>(this->udp_stream_port_));
+  }
 
   for (auto *phase : this->phases_) {
     std::string wire;
@@ -159,7 +316,14 @@ void EmporiaVueComponent::update() {
 
   SensorReading sensor_reading{};
 
+  if (this->udp_stream_port_ != 0) {
+    const uint32_t poll_ms = millis();
+    this->ensure_udp_socket_();
+    this->poll_udp_subscribers_(poll_ms);
+  }
+
   i2c::ErrorCode err = this->read(reinterpret_cast<uint8_t *>(&sensor_reading), sizeof(sensor_reading));
+  const uint32_t read_ms = millis();
 
   if (err != i2c::ErrorCode::ERROR_OK) {
     ESP_LOGE(TAG, "Failed to read from sensor due to I2C error %d", err);
@@ -211,6 +375,10 @@ void EmporiaVueComponent::update() {
       ESP_LOGW(TAG, "Detected %u missing reading(s), data may not be accurate!",
                static_cast<unsigned>(seq_delta - 1));
     }
+  }
+
+  if (this->udp_stream_port_ != 0) {
+    this->emit_udp_telemetry_(sensor_reading, read_ms);
   }
 
   for (auto *phase : this->phases_) {
